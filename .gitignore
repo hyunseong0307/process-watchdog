@@ -1,0 +1,21 @@
+# Linux build products
+/src/*.o
+/src/watchdog
+/src/demo/worker
+/src/tests/unit
+/src/tests/wakeup
+__pycache__/
+
+# Local state and settings
+/src/run-*/
+/run-*/
+.env
+
+# LaTeX intermediates
+/docs/*.aux
+/docs/*.log
+/docs/*.out
+/docs/*.toc
+/docs/*.xdv
+/docs/*.fls
+/docs/*.fdb_latexmk
