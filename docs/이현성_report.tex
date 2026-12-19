@@ -1,0 +1,248 @@
+% !TEX program = xelatex
+\documentclass[11pt,a4paper]{article}
+
+\usepackage{iftex}
+\ifXeTeX\else
+  \errmessage{Compile this file with XeLaTeX}
+  \csname @@end\endcsname
+\fi
+\usepackage[hangul]{kotex}
+\usepackage[margin=24mm]{geometry}
+\usepackage{graphicx,booktabs,tabularx,longtable,array}
+\usepackage{xcolor,tikz}
+\usetikzlibrary{arrows.meta,shapes.geometric}
+\usepackage[hidelinks]{hyperref}
+
+\setcounter{tocdepth}{1}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{4pt}
+\setlength{\tabcolsep}{4pt}
+\setlength{\textfloatsep}{12pt}
+\setlength{\floatsep}{12pt}
+\setlength{\abovecaptionskip}{5pt}
+\setlength{\belowcaptionskip}{2pt}
+\renewcommand{\topfraction}{.95}
+\renewcommand{\bottomfraction}{.90}
+\renewcommand{\textfraction}{.05}
+\renewcommand{\arraystretch}{1.22}
+\raggedbottom
+\newcolumntype{P}[1]{>{\raggedright\arraybackslash}p{#1}}
+\definecolor{diagramline}{HTML}{42606C}
+\definecolor{diagramfill}{HTML}{EDF4F6}
+\graphicspath{{figures/}{docs/figures/}}
+
+\title{시스템프로그래밍 텀프로젝트 최종 보고서\\[6pt]
+  \large Process Watchdog\\[3pt]
+  \normalsize 크래시 루프 방지 정책을 갖춘 프로세스 자원 감시 및 자동 복구 도구}
+\author{팀 이현성}
+\date{2026년 12월 19일}
+
+\begin{document}
+\maketitle
+\tableofcontents
+\clearpage
+
+\section{개요}
+
+\subsection{주제와 목적}
+Process Watchdog은 Linux에서 배치 작업을 실행하고 상태와 자원 사용량을 기록한다.
+장애 뒤 작업을 다시 실행하되, 짧은 시간에 장애가 반복되면 멈추고 종료 원인을 남긴다.
+
+\subsection{주요 기능}
+\begin{itemize}
+  \setlength{\itemsep}{1pt}\setlength{\parsep}{0pt}
+  \item \texttt{fork}/\texttt{execvp}로 자식을 실행해 \texttt{/proc}의 CPU·RSS를 1초마다 기록하고 파이프로 출력을 모은다.
+  \item 비정상 종료 또는 RSS 128 MiB 초과 뒤 재시작한다. 60초 내 장애가 세 건이면 리포트를 저장하고 종료한다.
+  \item 파일 잠금으로 같은 경로의 동시 실행을 막는다. 종료 요청 시 \texttt{waitpid}로 자식을 회수하고 로그를 보존한다.
+\end{itemize}
+
+\subsection{실행 환경}
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\toprule
+항목 & 사용 환경 \\
+\midrule
+운영체제 & Linux. WSL 2의 Ubuntu 22.04.5 LTS에서 빌드 및 확인 \\
+언어와 컴파일러 & C17 및 GCC 11.4.0 \\
+빌드와 테스트 & GNU Make로 빌드. Python 3 테스트 스크립트와 C 단위 테스트 실행 \\
+\bottomrule
+\end{tabularx}
+
+\section{요구사항과 사용자 시나리오}
+
+\subsection{요구사항}
+{\small
+\begin{tabularx}{\linewidth}{@{}lXP{.27\linewidth}@{}}
+\toprule
+ID & 요구사항 & 관련 기능 \\
+\midrule
+REQ-01 & 명령행 옵션과 실행 명령을 검증하고 대상을 자식으로 실행한다. & FEAT-01 \\
+REQ-02 & 대상의 CPU와 RSS를 주기적으로 기록한다. & FEAT-02 \\
+REQ-03 & 종료 원인을 판정하고 자식을 회수한다. & FEAT-03 \\
+REQ-04 & 장애 뒤 재시작하며, 60초 안에 세 번째 장애가 나면 리포트를 저장하고 멈춘다. & FEAT-04, FEAT-08 \\
+REQ-05 & RSS가 128 MiB를 넘으면 대상을 종료하고 재시작 정책을 적용한다. & FEAT-03, FEAT-05 \\
+REQ-06 & 파이프에서 출력을 수집하고 파일 크기에 따라 로그를 순환한다. & FEAT-06 \\
+REQ-07 & 같은 상태 디렉터리를 동시에 사용하지 않도록 잠근다. & FEAT-07 \\
+REQ-08 & 입출력 실패를 처리하고 파이프, 파일, 잠금과 자식 프로세스를 정리한다. & FEAT-01, FEAT-02, FEAT-03, FEAT-06, FEAT-07, FEAT-08 \\
+\bottomrule
+\end{tabularx}
+}
+
+\clearpage
+\subsection{사용자 시나리오}
+\textbf{SC-01 정상 감시와 작업 완료}\quad
+운영자가 \texttt{steady} 모드를 실행한다. Watchdog은 대상의 자원 사용량을 기록하고 출력 로그를 모은다.
+운영자는 \texttt{sample} 기록과 \texttt{complete} 메시지, Watchdog의 종료 코드 0을 확인한다.
+
+\textbf{SC-02 예외 상황 · 일시 장애 후 복구}\quad
+\texttt{fail-once}로 시작한 자식이 마커를 만든 뒤 코드 7로 종료한다.
+Watchdog은 장애를 기록하고 1초 뒤 같은 명령을 실행한다. 새 자식은 마커를 확인하고 정상 완료한다.
+
+\textbf{SC-03 예외 상황 · 반복 장애 차단}\quad
+\texttt{crash 7} 모드의 자식이 반복해서 코드 7로 종료한다. 최초 실행 뒤 두 번 재시작하고,
+세 번째 장애에서 \texttt{crash-report.txt}를 저장한 다음 Watchdog이 코드 3을 반환한다.
+
+\textbf{SC-04 예외 상황 · 동시 요청과 실행 중 종료}\quad
+운영자가 \texttt{stubborn}을 실행한 상태에서 같은 경로로 요청을 한 번 더 보낸다. 두 번째 요청은 코드 2로 끝난다.
+처음 실행한 Watchdog에 종료 시그널을 보낸 뒤 같은 경로로 다시 실행해 기존 로그와 새 로그가 함께 남는지 확인한다.
+
+\subsection{UML 다이어그램}
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[
+    x=1cm,y=.94cm,font=\small,
+    uc/.style={ellipse,draw=diagramline,fill=diagramfill,minimum width=3.45cm,minimum height=.72cm,align=center},
+    edge/.style={draw=diagramline,semithick}
+  ]
+    \draw[edge,rounded corners=2pt] (2.3,-.32) rectangle (14.8,4.52);
+    \node[anchor=north west,font=\small\bfseries] at (2.48,4.42) {Process Watchdog};
+    \draw[edge] (.88,2.85) circle (.22);
+    \draw[edge] (.88,2.63) -- (.88,1.9) (.53,2.43) -- (1.23,2.43)
+      (.88,1.9) -- (.53,1.53) (.88,1.9) -- (1.23,1.53);
+    \node at (.88,1.22) {운영자};
+    \node[uc] (run) at (5.12,3.34) {대상 실행과 자원 감시};
+    \node[uc] (logs) at (5.12,1.94) {로그와 리포트 확인};
+    \node[uc] (end) at (5.12,.54) {감시 종료 요청};
+    \node[uc] (retry) at (12.32,3.34) {일시 장애 복구};
+    \node[uc] (block) at (12.32,1.94) {반복 장애 차단};
+    \draw[edge] (1.25,2.43) -- (run.west);
+    \draw[edge] (1.25,2.43) -- (logs.west);
+    \draw[edge] (1.25,2.43) -- (end.west);
+    \draw[edge,dashed,-{Stealth}] (retry.west) --
+      node[above,font=\footnotesize] {$\ll$extend$\gg$} (run.east);
+    \draw[edge,dashed,-{Stealth}] (block.west) --
+      node[below right,font=\footnotesize] {$\ll$extend$\gg$} (run.south east);
+  \end{tikzpicture}
+  \caption{운영자의 유스케이스 다이어그램}
+  \label{fig:usecase}
+\end{figure}
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[
+    x=1cm,y=.90cm,font=\small,
+    lane/.style={draw=diagramline,fill=diagramfill,rounded corners=2pt,minimum width=2.55cm,minimum height=.63cm},
+    message/.style={-{Stealth},draw=diagramline,semithick},
+    txt/.style={font=\footnotesize,fill=white,inner sep=1.7pt}
+  ]
+    \node[lane] at (1.36,0) {운영자};
+    \node[lane] at (5.12,0) {Watchdog};
+    \node[lane] at (9.38,0) {대상 프로그램};
+    \node[lane] at (13.59,0) {로그·리포트};
+    \foreach \x in {1.36,5.12,9.38,13.59} {
+      \draw[diagramline,densely dashed] (\x,-.33) -- (\x,-6.35);
+    }
+    \draw[message] (1.36,-.91) -- node[txt,above] {crash 7 실행} (5.12,-.91);
+    \draw[diagramline,rounded corners=1pt] (3.45,-1.32) rectangle (14.89,-4.39);
+    \node[txt,anchor=west] at (3.57,-1.54) {\textbf{loop} 최초 실행과 재시작 두 번};
+    \draw[message] (5.12,-2.04) -- node[txt,above] {fork / execvp} (9.38,-2.04);
+    \draw[message,dashed] (9.38,-2.72) -- node[txt,above] {자식 종료 코드 7} (5.12,-2.72);
+    \draw[message] (5.12,-3.44) -- node[txt,above] {waitpid 후 장애 정보 기록} (13.59,-3.44);
+    \node[txt,anchor=west] at (3.55,-4.03) {첫 두 장애에서 1초 대기 후 다시 실행};
+    \draw[message] (5.12,-5.02) -- node[txt,above] {세 번째 장애에서 차단 리포트 저장} (13.59,-5.02);
+    \draw[message,dashed] (5.12,-5.89) -- node[txt,above] {종료 코드 3} (1.36,-5.89);
+  \end{tikzpicture}
+  \caption{반복 장애 차단 시퀀스 (SC-03)}
+  \label{fig:sequence}
+\end{figure}
+
+\clearpage
+\section{테스트 결과}
+
+\subsection{테스트 명세와 결과}
+Ubuntu에서 \texttt{make test}를 실행해 14건이 모두 통과했다. 테스트는 고유한 임시 경로를 사용한다.
+표의 ID는 \texttt{이현성\_spec.xlsx}의 Test 시트와 같다.
+
+{\footnotesize
+\renewcommand{\arraystretch}{1.10}
+\begin{longtable}{@{}P{.10\linewidth}P{.135\linewidth}P{.32\linewidth}P{.285\linewidth}P{.065\linewidth}@{}}
+\toprule
+ID & 상황 & 기대 결과 & 실제 결과 & 판정 \\
+\midrule
+\endfirsthead
+\toprule
+ID & 상황 & 기대 결과 & 실제 결과 & 판정 \\
+\midrule
+\endhead
+\bottomrule
+\endlastfoot
+TEST-01 & 정상 실행 & 표준 출력과 오류, CPU·RSS를 기록하고 코드 0으로 완료한다. & 샘플과 자식 로그 확인. 첫 CPU는 N/A, 이후 수치가 기록됐고 종료 0. & 통과 \\
+TEST-02 & 일시 장애 & 첫 종료 코드 7 뒤 재시작 한 번으로 복구한다. & 자식 종료 7, 재시작 1회, 최종 종료 0. & 통과 \\
+TEST-03 & 반복 장애 & 장애 3건에서 재시작을 멈추고 리포트와 종료 코드 3을 남긴다. & 재시작 2회. 리포트에 PID, 시각, 원인과 코드 7이 3건 남음. & 통과 \\
+TEST-04 & RSS 초과 & 128 MiB 초과를 감지하고 자식을 회수해 재시작한다. & 최대 RSS 193.22 MiB. RSS\_LIMIT 1건, 재시작 1회, 종료 0. & 통과 \\
+TEST-05 & 동시 요청 & 같은 경로 요청은 코드 2, 다른 경로나 잠금 해제 뒤는 실행된다. & 같은 경로 거절, 다른 경로 동시 실행, 종료 후 같은 경로 재사용 성공. & 통과 \\
+TEST-06 & 잘못된 입력 & 잘못된 옵션과 명령 누락에 사용법을 출력하고 종료 2. & 두 입력 모두 사용법과 코드 2 확인. 상태 디렉터리 생성 없음. & 통과 \\
+TEST-07 & 실행 오류 & 존재하지 않는 파일과 실행된 자식의 종료 127을 구분한다. & 실행 파일 없음은 재시작 없이 4. 실제 종료 127은 세 번 집계해 3. & 통과 \\
+TEST-08 & 실행 중 종료 & SIGTERM을 무시하면 SIGKILL로 종료하고 로그를 보존한다. & 자식을 회수하고 종료 143. 재실행 뒤 기존 로그와 새 출력 확인. & 통과 \\
+TEST-09 & 로그 순환 & 3.5 MiB 출력 뒤 최신 2.5 MiB를 원래 순서대로 보존한다. & 1·1·0.5 MiB로 남은 로그 3개의 마지막 바이트열이 원본과 일치. & 통과 \\
+TEST-10 & 경계값 & 60초를 포함하고 RSS 128 MiB를 넘는 경우만 종료한다. & 60초 차단, 61초 재시작. RSS 1바이트 초과에서만 종료 요청. & 통과 \\
+TEST-11 & 자식 자체 시그널 & 자식 자체 SIGTERM을 비정상 종료로 집계한다. & 리포트에 시그널 15가 3건 남았고 종료 3. & 통과 \\
+TEST-12 & 저장 오류 & 부분 쓰기와 EINTR을 처리하고 교체 실패 시 기존 리포트를 보존한다. & 5바이트 일치. 이전 리포트 보존, 임시 파일 정리, 종료 4 후 잠금 재사용. & 통과 \\
+TEST-13 & 대기 중 중단 & 재시작 대기 중 SIGINT를 받으면 새 자식을 띄우지 않는다. & 실행 1회, 재시작 0회, 종료 130. & 통과 \\
+TEST-14 & 시그널과 poll & poll 직전 시그널이 와도 알림 파이프로 루프를 깨운다. & SIGTERM 주입 뒤 self-pipe 감지, 자식 회수, 종료 143. & 통과 \\
+\end{longtable}
+}
+
+\clearpage
+\subsection{시연 상황별 결과}
+\begin{tabularx}{\linewidth}{@{}P{.26\linewidth}X@{}}
+\toprule
+시연 상황 & 확인한 결과 \\
+\midrule
+정상 실행과 결과 검증 & 정상 대상의 종료 코드는 0이다. 감시 로그에 CPU와 RSS, 자식 로그에 \texttt{complete}를 확인했다. \\
+동시 요청 & 첫 실행이 상태 디렉터리를 잡고 있는 동안 같은 경로로 보낸 요청이 코드 2로 거절됐다. \\
+잘못된 입력 & \texttt{--bogus} 입력에서 사용법이 출력되고 코드 2가 반환됐다. \\
+실행 중 중단 & Watchdog에 SIGTERM을 보냈다. 종료를 무시한 자식에 SIGKILL을 보낸 뒤 회수했다. Watchdog은 143으로 끝났고 같은 경로로 재실행한 뒤 이전 로그가 남았다. \\
+\bottomrule
+\end{tabularx}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\linewidth]{normal.png}
+  \caption{정상 실행 결과와 CPU·RSS 로그}
+  \label{fig:normal}
+\end{figure}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\linewidth]{shutdown.png}
+  \caption{종료 요청, 강제 종료 및 자식 회수 기록}
+  \label{fig:shutdown}
+\end{figure}
+
+\clearpage
+\section{결론}
+자동 재시작을 하면서도 반복 장애를 막고 원인을 확인할 수 있도록 구현했다.
+같은 상태 경로는 파일 잠금으로 보호한다. 종료 시에는 자식을 회수하고 파이프에서 남은 출력을 읽은 뒤 파일 디스크립터를 닫는다.
+
+CPU와 RSS는 감시 대상의 PID에서만 읽으므로, 대상이 여러 하위 프로세스를 띄운 경우 전체 자원 사용량을 보여 주지 못한다.
+RSS 한도, 감시 간격, 장애 시간창도 현재 코드에 고정돼 있다. 이후에는 자원 집계를 프로세스 그룹까지 넓히고, 운영자가 프로그램마다 정책을 지정하도록 명령행 옵션을 추가할 수 있다.
+
+\appendix
+\section{저장소와 시연 동영상}
+\begin{itemize}
+  \item \href{https://github.com/hyunseong0307/process-watchdog}{GitHub 저장소}
+  \item \href{https://drive.google.com/file/d/14Vmvm4OqQKlXJzCNLPjFseo51kS4ka6H/view?usp=sharing}{Process Watchdog 시연 동영상}
+\end{itemize}
+
+\end{document}
